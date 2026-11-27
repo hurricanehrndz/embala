@@ -7,16 +7,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
+
+mod support;
+use support::{build, setup_payload, stderr, tmp};
 
 const CREDENTIALS: &[u8] = b"[default]\naws_access_key_id = test\n";
-
-fn tmp(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 /// pkg + setup config shipping `hello.exe` and, under `credential_keys`, the
 /// osconfig-sync-style `secrets/credentials` entry (not staged here).
@@ -58,21 +54,6 @@ fn stage_credentials(dir: &Path) {
     fs::write(dir.join("secrets/credentials"), CREDENTIALS).unwrap();
 }
 
-fn build(config: &Path, formats: &str) -> Output {
-    let out = config.parent().unwrap().join("dist");
-    Command::new(env!("CARGO_BIN_EXE_embala"))
-        .args(["build", "--config"])
-        .arg(config)
-        .args(["--formats", formats, "--out-dir"])
-        .arg(out)
-        .output()
-        .expect("run embala")
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
 /// `name -> (mode, contents)` of every entry in the built .pkg's cpio payload.
 fn pkg_payload(dir: &Path) -> BTreeMap<String, (u64, Vec<u8>)> {
     let archive = fs::read(dir.join("dist/hello-0.1.0.pkg")).unwrap();
@@ -102,28 +83,6 @@ fn pkg_payload(dir: &Path) -> BTreeMap<String, (u64, Vec<u8>)> {
         entries.insert(name, (mode, data));
         rest = &rest[76 + name_size + file_size..];
     }
-}
-
-/// The built setup.exe's payload zip (`dest -> contents`) and install.lua.
-fn setup_payload(dir: &Path) -> (BTreeMap<String, Vec<u8>>, String) {
-    let bytes = fs::read(dir.join("dist/hello-0.1.0-x86_64-setup.exe")).unwrap();
-    let trailer = embala_setup_overlay::Trailer::parse(
-        &bytes[bytes.len() - embala_setup_overlay::TRAILER_LEN..],
-    )
-    .unwrap();
-    let section = |s: embala_setup_overlay::Section| {
-        bytes[s.offset as usize..(s.offset + s.len) as usize].to_vec()
-    };
-    let mut zip = zip::ZipArchive::new(Cursor::new(section(trailer.payload_zip))).unwrap();
-    let mut files = BTreeMap::new();
-    for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).unwrap();
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data).unwrap();
-        files.insert(entry.name().to_string(), data);
-    }
-    let install_lua = String::from_utf8(section(trailer.install_lua)).unwrap();
-    (files, install_lua)
 }
 
 #[test]

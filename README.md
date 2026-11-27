@@ -168,6 +168,34 @@ files = [{ src = "dist/Hello.app", dest = "Hello.app" }]
   files are rejected.
 - `optional = true` keeps a directory `src` that is present.
 
+## msi, nupkg and setup directory sources
+
+In `[msi]`, `[nupkg]` and `[setup]` (top-level or in a component), a file
+entry's `src` can also be a directory. Each regular file in its tree becomes
+its own entry with dest `dest/<path in the tree>`, and `dest = "."` puts the
+files directly in the install directory:
+
+```toml
+[setup]
+main-executable = "bin/hello.exe"   # may name a file inside the tree
+files = [{ src = "dist/win", dest = "bin" }]
+```
+
+- A symlink to a file ships the target's bytes. A dangling symlink, a
+  symlink to a directory, and sockets, FIFOs or device files fail the build.
+  A `src` that is itself a symlink to a directory is followed.
+- Empty directories are not shipped. A directory `src` with no files at all
+  is an error, as is `dest = "."` on a file `src`.
+- Two entries with the same dest fail the build, compared case-insensitively
+  (`Foo.dll` and `foo.dll` collide on Windows).
+- `optional = true` drops an absent directory. `main-executable`, a shortcut
+  target or a service executable inside it is then an error, as for an
+  absent file.
+- `[nupkg]` `shim = false` on a directory applies to the `.exe` files in it,
+  the only files Chocolatey shims. Style `"download"` never reads `src`, so
+  nothing is expanded there.
+- An `.msi` holds at most 32767 files.
+
 ## pkg components
 
 A flat `[pkg]` (`files`, `directories`, `install-location`, `scripts` directly
