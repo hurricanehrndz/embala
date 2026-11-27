@@ -75,6 +75,7 @@ pub struct PkgFileEntry {
 trait Payload {
     fn src(&self) -> &Path;
     fn dest(&self) -> &str;
+    fn set_dest(&mut self, dest: String);
     fn optional(&self) -> bool;
 }
 
@@ -97,6 +98,9 @@ impl Payload for FileEntry {
     fn dest(&self) -> &str {
         &self.dest
     }
+    fn set_dest(&mut self, dest: String) {
+        self.dest = dest;
+    }
     fn optional(&self) -> bool {
         self.optional
     }
@@ -108,6 +112,9 @@ impl Payload for PkgFileEntry {
     }
     fn dest(&self) -> &str {
         &self.dest
+    }
+    fn set_dest(&mut self, dest: String) {
+        self.dest = dest;
     }
     fn optional(&self) -> bool {
         self.optional
@@ -130,7 +137,7 @@ fn drop_absent<T: Payload>(section: &str, files: &mut Vec<T>, base: &Path) -> Re
         if file.optional() && optional_src_absent(&src)? {
             eprintln!("{section}: skipped optional {} (not found)", src.display());
             dropped.push(Dropped {
-                dest: file.dest().to_string(),
+                dest: normalize_dest(file.dest()),
                 src,
             });
         } else {
@@ -226,6 +233,8 @@ fn trim_trailing(path: &Path) -> &Path {
 /// provided, or one inside a skipped optional directory's dest, instead of
 /// building a package that points at nothing. `kept` is every dest still in
 /// the build, after [`expand_dirs`] (another entry may provide the same dest).
+/// A skipped entry with dest `"."` could have held any dest, so it is named
+/// only as a possible cause.
 fn ensure_not_dropped<'a>(
     section: &str,
     dropped: &[Dropped],
@@ -236,16 +245,22 @@ fn ensure_not_dropped<'a>(
         if kept.contains(&dest) {
             continue;
         }
-        let inside = |d: &Dropped| {
+        let inside = |d: &&Dropped| {
             d.dest == dest
-                || d.dest == "."
                 || dest
                     .strip_prefix(d.dest.as_str())
                     .is_some_and(|rest| rest.starts_with('/'))
         };
-        if let Some(d) = dropped.iter().find(|d| inside(d)) {
+        if let Some(d) = dropped.iter().find(inside) {
             bail!(
                 "{section}: {field} {dest:?} is an optional file that was absent ({} not found)",
+                d.src.display()
+            );
+        }
+        if let Some(d) = dropped.iter().find(|d| d.dest == ".") {
+            bail!(
+                "{section}: {field} {dest:?} is not installed; it may have been inside \
+                 optional {} (not found)",
                 d.src.display()
             );
         }
@@ -253,13 +268,30 @@ fn ensure_not_dropped<'a>(
     Ok(())
 }
 
-/// Replace each entry whose `src` (resolved against `base`) is a directory with
-/// one entry per regular file in its tree, made by `child(entry, src, dest)`:
-/// `src` is the entry's own `src` joined with the file's relative path, `dest`
-/// is `dest/rel` (just `rel` for `dest = "."`). Files are sorted by path,
-/// file symlinks ship their target's bytes, and empty directories are
-/// skipped. A src that is not found is left to the format writer, which
-/// already reports it.
+/// `dest` in one spelling: `\` as `/`, without empty or `.` segments (so no
+/// leading `./`, trailing `/` or `//`); `"."` when nothing is left, meaning
+/// the install directory itself.
+fn normalize_dest(dest: &str) -> String {
+    let dest = dest.replace('\\', "/");
+    let segments: Vec<&str> = dest
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segments.is_empty() {
+        ".".to_string()
+    } else {
+        segments.join("/")
+    }
+}
+
+/// Normalize every dest (see [`normalize_dest`]) and replace each entry
+/// whose `src` (resolved against `base`) is a directory with one entry per
+/// regular file in its tree, made by `child(entry, src, dest)`: `src` is the
+/// entry's own `src` joined with the file's relative path, `dest` is
+/// `dest/rel` (just `rel` for `dest = "."`). Files are sorted by path, file
+/// symlinks ship their target's bytes, and empty directories are skipped. A
+/// src that does not exist is an error (absent optional ones are already
+/// dropped).
 fn expand_dirs<T: Payload>(
     section: &str,
     files: &mut Vec<T>,
@@ -267,17 +299,25 @@ fn expand_dirs<T: Payload>(
     child: impl Fn(&T, PathBuf, String) -> T,
 ) -> Result<()> {
     let mut expanded = Vec::with_capacity(files.len());
-    for file in files.drain(..) {
+    for mut file in files.drain(..) {
         let src = base.join(file.src());
+        let dest = normalize_dest(file.dest());
         // `metadata`, not `symlink_metadata`: a top-level src that is a
         // symlink to a directory is followed, as `[pkg]` does.
-        if !std::fs::metadata(&src).is_ok_and(|m| m.is_dir()) {
-            if file.dest() == "." {
+        let meta = std::fs::metadata(&src).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                anyhow::anyhow!("{section}: payload src {} does not exist", src.display())
+            }
+            _ => anyhow::Error::new(e).context(format!("reading {}", src.display())),
+        })?;
+        if !meta.is_dir() {
+            if dest == "." {
                 bail!(
                     "{section}: dest \".\" needs a directory src, but {} is not one",
                     src.display()
                 );
             }
+            file.set_dest(dest);
             expanded.push(file);
             continue;
         }
@@ -288,11 +328,11 @@ fn expand_dirs<T: Payload>(
         }
         rels.sort();
         for rel in rels {
-            let dest = match file.dest() {
+            let tree_dest = match dest.as_str() {
                 "." => rel.clone(),
                 dir => format!("{dir}/{rel}"),
             };
-            expanded.push(child(&file, file.src().join(&rel), dest));
+            expanded.push(child(&file, file.src().join(&rel), tree_dest));
         }
     }
     *files = expanded;
@@ -343,13 +383,22 @@ fn walk_files(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Fail on two entries with the same dest, ignoring case: Windows paths are
+/// Fail on two entries with the same dest, or a file at another's parent
+/// directory (`a` and `a/z.dll`), ignoring case: Windows paths are
 /// case-insensitive, so `Foo.dll` and `foo.dll` would overwrite each other.
+/// Expects dests already normalized by [`expand_dirs`].
 fn ensure_unique_dests<'a>(section: &str, dests: impl IntoIterator<Item = &'a str>) -> Result<()> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeMap::new();
     for dest in dests {
-        if !seen.insert(dest.to_lowercase()) {
+        if seen.insert(dest.to_lowercase(), dest).is_some() {
             bail!("{section}: two files share the dest {dest:?} (case-insensitively)");
+        }
+    }
+    for (lower, dest) in &seen {
+        for (i, _) in lower.match_indices('/') {
+            if let Some(file) = seen.get(&lower[..i]) {
+                bail!("{section}: dest {file:?} is a file, but {dest:?} needs it as a directory");
+            }
         }
     }
     Ok(())
@@ -690,6 +739,9 @@ impl Payload for NupkgFileEntry {
     }
     fn dest(&self) -> &str {
         &self.dest
+    }
+    fn set_dest(&mut self, dest: String) {
+        self.dest = dest;
     }
     fn optional(&self) -> bool {
         self.optional
@@ -2191,6 +2243,99 @@ files = [{ src = "dist", dest = "app", optional = true }]"#,
                 .to_string();
             assert!(err.contains(needle), "{files}: {err}");
         }
+    }
+
+    #[test]
+    fn dests_are_normalized_before_joining_and_comparing() {
+        // Why: `bin/`, `./bin` and `bin` are one install path, and the setup
+        // writer reads `\` as `/`; spelling must not change what installs or
+        // let two files land on the same path.
+        let dir = tree_dir("normalize");
+        let mut setup: SetupSection = toml::from_str(
+            r#"arch = "x86_64"
+main-executable = "bin/a/b/c.exe"
+files = [{ src = "tree", dest = "./bin/" }, { src = "dist/hello.exe", dest = "x\\y//hello.exe" }]
+shortcuts = [{ name = "Z", target = "bin/a/z.dll" }]"#,
+        )
+        .unwrap();
+        setup.drop_absent_optional(&dir).unwrap();
+        assert_eq!(
+            setup.installed_dests(),
+            ["bin/a/b/c.exe", "bin/a/z.dll", "bin/b.txt", "x/y/hello.exe"]
+        );
+        let mut msi = msi_with(r#"{ src = "tree", dest = "./" }, { src = "dist", dest = "" }"#);
+        msi.drop_absent_optional(&dir).unwrap();
+        assert_eq!(
+            msi_dests(&msi),
+            ["a/b/c.exe", "a/z.dll", "b.txt", "hello.exe"]
+        );
+
+        let mut setup: SetupSection = toml::from_str(
+            r#"arch = "x86_64"
+files = [{ src = "tree", dest = "." }, { src = "dist/hello.exe", dest = "A\\Z.dll" }]"#,
+        )
+        .unwrap();
+        let err = setup.drop_absent_optional(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("setup: two files share the dest \"A/Z.dll\""),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_file_where_a_directory_is_needed_is_rejected() {
+        // Why: Windows cannot create `a/z.dll` beside a file named `a`; the
+        // build must fail, not the install.
+        let dir = tree_dir("file-dir");
+        let err =
+            msi_with(r#"{ src = "tree", dest = "." }, { src = "dist/hello.exe", dest = "A" }"#)
+                .drop_absent_optional(&dir)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("msi: dest \"A\" is a file, but \"a/b/c.exe\" needs it as a directory"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_missing_src_is_reported_before_its_dests_are_checked() {
+        let dir = optional_dir("missing-src");
+        for (dest, main) in [(".", "app.exe"), ("bin", "bin/app.exe")] {
+            let mut setup: SetupSection = toml::from_str(&format!(
+                "arch = \"x86_64\"\nmain-executable = \"{main}\"\n\
+                 files = [{{ src = \"nope\", dest = \"{dest}\" }}]"
+            ))
+            .unwrap();
+            let err = setup.drop_absent_optional(&dir).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!(
+                    "setup: payload src {} does not exist",
+                    dir.join("nope").display()
+                )),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_absent_optional_root_directory_is_only_a_possible_cause() {
+        // Why: a dropped `dest = "."` could have held any file, so a typo'd
+        // main-executable must not be blamed on it as a certainty.
+        let dir = optional_dir("absent-root");
+        let mut msi = msi_with(
+            r#"{ src = "absent", dest = ".", optional = true }, { src = "dist/hello.exe", dest = "hello.exe" }"#,
+        );
+        msi.main_executable = "helo.exe".to_string();
+        let err = msi.drop_absent_optional(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("msi: main-executable \"helo.exe\" is not installed; it may have been inside optional"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("is an optional file that was absent"),
+            "{err}"
+        );
     }
 
     #[cfg(unix)]
