@@ -186,8 +186,11 @@ files = [{ src = "dist/win", dest = "bin" }]
   A `src` that is itself a symlink to a directory is followed.
 - Empty directories are not shipped. A directory `src` with no files at all
   is an error, as is `dest = "."` on a file `src`.
-- Dests are normalized first: `\` reads as `/`, and `./`, a trailing `/`
-  and `//` are dropped, so `"./bin/"` is `"bin"`.
+- Dests, and `main-executable`, shortcut targets and the msi service
+  `executable`, are normalized first: `\` reads as `/`, and `./`, a trailing
+  `/` and `//` are dropped, so `"./bin/"` is `"bin"`. An empty dest or one
+  starting with `/` or `\` is an error; only `"."` means the install
+  directory.
 - Two entries with the same dest, or a file where another entry needs a
   directory (`a` and `a/z.dll`), fail the build, compared case-insensitively
   (`Foo.dll` and `foo.dll` collide on Windows).

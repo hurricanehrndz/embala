@@ -75,7 +75,6 @@ pub struct PkgFileEntry {
 trait Payload {
     fn src(&self) -> &Path;
     fn dest(&self) -> &str;
-    fn set_dest(&mut self, dest: String);
     fn optional(&self) -> bool;
 }
 
@@ -98,9 +97,6 @@ impl Payload for FileEntry {
     fn dest(&self) -> &str {
         &self.dest
     }
-    fn set_dest(&mut self, dest: String) {
-        self.dest = dest;
-    }
     fn optional(&self) -> bool {
         self.optional
     }
@@ -112,9 +108,6 @@ impl Payload for PkgFileEntry {
     }
     fn dest(&self) -> &str {
         &self.dest
-    }
-    fn set_dest(&mut self, dest: String) {
-        self.dest = dest;
     }
     fn optional(&self) -> bool {
         self.optional
@@ -137,7 +130,7 @@ fn drop_absent<T: Payload>(section: &str, files: &mut Vec<T>, base: &Path) -> Re
         if file.optional() && optional_src_absent(&src)? {
             eprintln!("{section}: skipped optional {} (not found)", src.display());
             dropped.push(Dropped {
-                dest: normalize_dest(file.dest()),
+                dest: file.dest().to_string(),
                 src,
             });
         } else {
@@ -268,23 +261,42 @@ fn ensure_not_dropped<'a>(
     Ok(())
 }
 
-/// `dest` in one spelling: `\` as `/`, without empty or `.` segments (so no
-/// leading `./`, trailing `/` or `//`); `"."` when nothing is left, meaning
-/// the install directory itself.
-fn normalize_dest(dest: &str) -> String {
-    let dest = dest.replace('\\', "/");
-    let segments: Vec<&str> = dest
+/// Rewrite `dest` (a file dest, or a field naming one) in one spelling: `\`
+/// as `/`, without empty or `.` segments (so no `./`, trailing `/` or `//`);
+/// `"."` when nothing is left, meaning the install directory itself. Empty
+/// and absolute dests are errors; `..` and drive letters are left for the
+/// format writers to reject.
+fn normalize_dest(section: &str, field: &str, dest: &mut String) -> Result<()> {
+    if dest.is_empty() {
+        bail!("{section}: {field} must not be empty (\".\" is the install directory)");
+    }
+    if dest.starts_with(['/', '\\']) {
+        bail!("{section}: {field} {dest:?} must be relative to the install directory");
+    }
+    let slashed = dest.replace('\\', "/");
+    let segments: Vec<&str> = slashed
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
         .collect();
-    if segments.is_empty() {
+    *dest = if segments.is_empty() {
         ".".to_string()
     } else {
         segments.join("/")
-    }
+    };
+    Ok(())
 }
 
-/// Normalize every dest (see [`normalize_dest`]) and replace each entry
+/// [`normalize_dest`] on every entry's dest.
+fn normalize_file_dests<'a>(
+    section: &str,
+    dests: impl IntoIterator<Item = &'a mut String>,
+) -> Result<()> {
+    dests
+        .into_iter()
+        .try_for_each(|dest| normalize_dest(section, "dest", dest))
+}
+
+/// Replace each entry
 /// whose `src` (resolved against `base`) is a directory with one entry per
 /// regular file in its tree, made by `child(entry, src, dest)`: `src` is the
 /// entry's own `src` joined with the file's relative path, `dest` is
@@ -299,9 +311,9 @@ fn expand_dirs<T: Payload>(
     child: impl Fn(&T, PathBuf, String) -> T,
 ) -> Result<()> {
     let mut expanded = Vec::with_capacity(files.len());
-    for mut file in files.drain(..) {
+    for file in files.drain(..) {
         let src = base.join(file.src());
-        let dest = normalize_dest(file.dest());
+        let dest = file.dest().to_string();
         // `metadata`, not `symlink_metadata`: a top-level src that is a
         // symlink to a directory is followed, as `[pkg]` does.
         let meta = std::fs::metadata(&src).map_err(|e| match e.kind() {
@@ -317,7 +329,6 @@ fn expand_dirs<T: Payload>(
                     src.display()
                 );
             }
-            file.set_dest(dest);
             expanded.push(file);
             continue;
         }
@@ -386,7 +397,7 @@ fn walk_files(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
 /// Fail on two entries with the same dest, or a file at another's parent
 /// directory (`a` and `a/z.dll`), ignoring case: Windows paths are
 /// case-insensitive, so `Foo.dll` and `foo.dll` would overwrite each other.
-/// Expects dests already normalized by [`expand_dirs`].
+/// Expects dests already normalized by [`normalize_dest`].
 fn ensure_unique_dests<'a>(section: &str, dests: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut seen = std::collections::BTreeMap::new();
     for dest in dests {
@@ -483,6 +494,16 @@ pub struct MsiRegistryValue {
 }
 
 impl MsiSection {
+    /// [`normalize_dest`] on file dests and the fields naming one.
+    fn normalize(&mut self) -> Result<()> {
+        normalize_file_dests("msi", self.files.iter_mut().map(|f| &mut f.dest))?;
+        normalize_dest("msi", "main-executable", &mut self.main_executable)?;
+        if let Some(executable) = self.service.as_mut().and_then(|s| s.executable.as_mut()) {
+            normalize_dest("msi", "service executable", executable)?;
+        }
+        Ok(())
+    }
+
     /// Drop absent optional files and expand directory srcs into their
     /// files; `main-executable` and the service executable must not name a
     /// dropped file.
@@ -740,9 +761,6 @@ impl Payload for NupkgFileEntry {
     fn dest(&self) -> &str {
         &self.dest
     }
-    fn set_dest(&mut self, dest: String) {
-        self.dest = dest;
-    }
     fn optional(&self) -> bool {
         self.optional
     }
@@ -824,6 +842,11 @@ pub struct NupkgSection {
 }
 
 impl NupkgSection {
+    /// [`normalize_dest`] on file dests, download style's included.
+    fn normalize(&mut self) -> Result<()> {
+        normalize_file_dests("nupkg", self.files.iter_mut().map(|f| &mut f.dest))
+    }
+
     /// Drop absent optional files and expand directory srcs into their
     /// files. Download style never reads `src`, and validation rejects
     /// `optional` there, so it has nothing to drop or expand.
@@ -1023,6 +1046,23 @@ pub struct SetupSection {
 }
 
 impl SetupSection {
+    /// [`normalize_dest`] on file dests and the fields naming one.
+    fn normalize(&mut self) -> Result<()> {
+        let files = self
+            .files
+            .iter_mut()
+            .chain(self.components.iter_mut().flat_map(|c| c.files.iter_mut()));
+        normalize_file_dests("setup", files.map(|f| &mut f.dest))?;
+        if let Some(main) = &mut self.main_executable {
+            normalize_dest("setup", "main-executable", main)?;
+        }
+        for shortcut in &mut self.shortcuts {
+            let field = format!("shortcut {:?} target", shortcut.name);
+            normalize_dest("setup", &field, &mut shortcut.target)?;
+        }
+        Ok(())
+    }
+
     /// Every dest a completed install would carry (top-level + component files).
     /// Used to check shortcut/main-executable targets resolve (spec R20).
     fn installed_dests(&self) -> Vec<&str> {
@@ -1120,7 +1160,18 @@ impl Config {
         Ok(config)
     }
 
-    fn validate(&self) -> Result<()> {
+    /// Normalizes msi/nupkg/setup dests (see [`normalize_dest`]) first, so
+    /// every later check and builder sees one spelling.
+    fn validate(&mut self) -> Result<()> {
+        if let Some(msi) = &mut self.msi {
+            msi.normalize()?;
+        }
+        if let Some(nupkg) = &mut self.nupkg {
+            nupkg.normalize()?;
+        }
+        if let Some(setup) = &mut self.setup {
+            setup.normalize()?;
+        }
         let p = &self.package;
         if p.name.is_empty()
             || !p
@@ -1343,7 +1394,7 @@ mod tests {
     }
 
     fn parse(text: &str) -> Result<Config> {
-        let config: Config = toml::from_str(text)?;
+        let mut config: Config = toml::from_str(text)?;
         config.validate()?;
         Ok(config)
     }
@@ -2245,39 +2296,176 @@ files = [{ src = "dist", dest = "app", optional = true }]"#,
         }
     }
 
+    /// A loaded config holding just `section` (TOML, with its header).
+    fn config_with(section: &str) -> Result<Config> {
+        parse(&format!(
+            "[package]\nname = \"hello\"\ndisplay-name = \"Hello\"\nversion = \"0.1.0\"\n\
+             identifier = \"ca.hrndz.hello\"\npublisher = \"P\"\ndescription = \"D\"\n\n{section}"
+        ))
+    }
+
     #[test]
     fn dests_are_normalized_before_joining_and_comparing() {
         // Why: `bin/`, `./bin` and `bin` are one install path, and the setup
         // writer reads `\` as `/`; spelling must not change what installs or
         // let two files land on the same path.
         let dir = tree_dir("normalize");
-        let mut setup: SetupSection = toml::from_str(
-            r#"arch = "x86_64"
+        let mut config = config_with(
+            r#"[setup]
+arch = "x86_64"
 main-executable = "bin/a/b/c.exe"
 files = [{ src = "tree", dest = "./bin/" }, { src = "dist/hello.exe", dest = "x\\y//hello.exe" }]
 shortcuts = [{ name = "Z", target = "bin/a/z.dll" }]"#,
         )
         .unwrap();
+        let setup = config.setup.as_mut().unwrap();
         setup.drop_absent_optional(&dir).unwrap();
         assert_eq!(
             setup.installed_dests(),
             ["bin/a/b/c.exe", "bin/a/z.dll", "bin/b.txt", "x/y/hello.exe"]
         );
-        let mut msi = msi_with(r#"{ src = "tree", dest = "./" }, { src = "dist", dest = "" }"#);
+        let mut config = config_with(
+            r#"[msi]
+arch = "x86_64"
+main-executable = "hello.exe"
+files = [{ src = "tree", dest = "./" }, { src = "dist", dest = "./." }]"#,
+        )
+        .unwrap();
+        let msi = config.msi.as_mut().unwrap();
         msi.drop_absent_optional(&dir).unwrap();
         assert_eq!(
-            msi_dests(&msi),
+            msi_dests(msi),
             ["a/b/c.exe", "a/z.dll", "b.txt", "hello.exe"]
         );
 
-        let mut setup: SetupSection = toml::from_str(
-            r#"arch = "x86_64"
+        let mut config = config_with(
+            r#"[setup]
+arch = "x86_64"
 files = [{ src = "tree", dest = "." }, { src = "dist/hello.exe", dest = "A\\Z.dll" }]"#,
         )
         .unwrap();
+        let setup = config.setup.as_mut().unwrap();
         let err = setup.drop_absent_optional(&dir).unwrap_err().to_string();
         assert!(
             err.contains("setup: two files share the dest \"A/Z.dll\""),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn references_are_normalized_like_dests() {
+        // Why: these configs built before directory srcs; normalizing only
+        // the dests made their references stop matching.
+        let dir = optional_dir("normalize-refs");
+        let mut config = config_with(
+            r#"[setup]
+arch = "x86_64"
+main-executable = "bin\\app.exe"
+files = [{ src = "dist/hello.exe", dest = "bin\\app.exe" }]
+shortcuts = [{ name = "App", target = "./bin/app.exe" }]"#,
+        )
+        .unwrap();
+        let setup = config.setup.as_mut().unwrap();
+        setup.drop_absent_optional(&dir).unwrap();
+        // Lowering and the shortcut see the same spelling as the payload.
+        assert_eq!(setup.main_executable.as_deref(), Some("bin/app.exe"));
+        assert_eq!(setup.shortcuts[0].target, "bin/app.exe");
+
+        let mut config = config_with(
+            r#"[msi]
+arch = "x86_64"
+main-executable = "hello.exe"
+files = [{ src = "dist", dest = "." }]
+service = { name = "a", start = "auto", executable = "./hello.exe" }"#,
+        )
+        .unwrap();
+        let msi = config.msi.as_mut().unwrap();
+        msi.drop_absent_optional(&dir).unwrap();
+        let service = msi.service.as_ref().unwrap();
+        assert_eq!(service.executable.as_deref(), Some("hello.exe"));
+    }
+
+    #[test]
+    fn nupkg_dests_are_normalized_before_load_validation() {
+        // Why: msi and setup accept `bin/`; nupkg must not reject it at load.
+        let config = config_with(
+            r#"[nupkg]
+style = "embedded"
+files = [{ src = "dist/hello.exe", dest = "bin/" }]"#,
+        )
+        .unwrap();
+        assert_eq!(config.nupkg.unwrap().files[0].dest, "bin");
+    }
+
+    #[test]
+    fn empty_and_absolute_dests_are_rejected() {
+        // Why: dropping a leading empty segment would turn `/bin/app.exe` or
+        // a UNC path into a relative dest and build it; only "." is the root.
+        let msi = "[msi]\narch = \"x86_64\"\nmain-executable = \"app.exe\"";
+        let nupkg = "[nupkg]\nstyle = \"embedded\"";
+        for (dest, needle) in [
+            ("/bin/app.exe", r#"dest "/bin/app.exe" must be relative"#),
+            (
+                r"\\\\srv\\share\\app.exe",
+                r#"dest "\\\\srv\\share\\app.exe" must be relative"#,
+            ),
+            (r"\\app.exe", r#"dest "\\app.exe" must be relative"#),
+            ("", "dest must not be empty"),
+        ] {
+            for (section, head) in [("msi", msi), ("nupkg", nupkg)] {
+                let files = format!("files = [{{ src = \"a\", dest = \"{dest}\" }}]");
+                let err = config_with(&format!("{head}\n{files}"))
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(&format!("{section}: {needle}")), "{err}");
+            }
+        }
+        for (text, needle) in [
+            (
+                format!(
+                    "{msi}\nfiles = [{{ src = \"a\", dest = \"app.exe\" }}]\n\
+                     service = {{ name = \"a\", start = \"auto\", executable = \"/app.exe\" }}"
+                ),
+                r#"msi: service executable "/app.exe" must be relative"#,
+            ),
+            (
+                "[setup]\narch = \"x86_64\"\nmain-executable = \"/app.exe\"\n\
+                 files = [{ src = \"a\", dest = \"app.exe\" }]"
+                    .to_string(),
+                r#"setup: main-executable "/app.exe" must be relative"#,
+            ),
+        ] {
+            let err = config_with(&text).unwrap_err().to_string();
+            assert!(err.contains(needle), "{err}");
+        }
+        // `..` and drive letters survive normalization for the writers to
+        // reject.
+        for (raw, normalized) in [("a/../b", "a/../b"), ("C:\\x", "C:/x")] {
+            let mut dest = raw.to_string();
+            normalize_dest("msi", "dest", &mut dest).unwrap();
+            assert_eq!(dest, normalized);
+        }
+    }
+
+    #[test]
+    fn a_dropped_optional_dest_is_compared_normalized() {
+        let dir = optional_dir("dropped-normalized");
+        let mut config = config_with(
+            r#"[msi]
+arch = "x86_64"
+main-executable = "app/x.exe"
+files = [{ src = "absent", dest = "./app/", optional = true }, { src = "dist/hello.exe", dest = "hello.exe" }]"#,
+        )
+        .unwrap();
+        let err = config
+            .msi
+            .as_mut()
+            .unwrap()
+            .drop_absent_optional(&dir)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("msi: main-executable \"app/x.exe\" is an optional file that was absent"),
             "{err}"
         );
     }
