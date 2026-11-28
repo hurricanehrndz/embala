@@ -23,7 +23,7 @@ pub(crate) fn write<F: Read + Write + Seek>(package: &mut msi::Package<F>, spec:
     summary.set_comments(spec.description.clone());
     // Template = "<arch>;<language>", e.g. "x64;1033".
     summary.set_arch(spec.arch.template());
-    summary.set_languages(&[msi::Language::from_code(1033)]);
+    summary.set_languages(&[msi::LanguageId::from_id(1033)]);
     summary.set_creating_application("embala");
     // Revision = PackageCode: identifies this exact package build.
     summary.set_uuid(guids::package_uuid(&spec.identifier, &spec.version));
