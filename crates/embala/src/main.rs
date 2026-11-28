@@ -186,7 +186,8 @@ fn build(
     };
 
     // Every builder (and the setup lowering) sees the file lists with absent
-    // optional entries already gone, as if the config never listed them.
+    // optional entries already gone, as if the config never listed them, and
+    // directory srcs (other than [pkg]'s) already expanded into their files.
     let base = config_path.parent().unwrap_or(Path::new("."));
     for format in &formats {
         drop_absent_optional(&mut config, *format, base)?;
@@ -211,7 +212,8 @@ fn build(
     Ok(())
 }
 
-/// Drop absent `optional` payload files from `format`'s section, if present.
+/// Drop absent `optional` payload files from `format`'s section, if present,
+/// and expand its directory srcs.
 /// Only requested formats are touched, so an unbuilt section neither prints
 /// skip notes nor fails on its references.
 fn drop_absent_optional(config: &mut Config, format: Format, base: &Path) -> Result<()> {

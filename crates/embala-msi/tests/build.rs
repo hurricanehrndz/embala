@@ -204,6 +204,26 @@ fn msiextract_round_trips_the_payload() {
 }
 
 #[test]
+fn more_files_than_a_16_bit_sequence_is_rejected() {
+    // Why: File.Sequence is an int16, so file 32768 would wrap negative and
+    // msiexec would reject (or misinstall) the package. Validation runs
+    // before any src is read, so the srcs need not exist.
+    let mut spec = test_spec(&tmp("payload-many"));
+    spec.files = (0..=i16::MAX as usize)
+        .map(|i| FileSpec {
+            src: PathBuf::from(format!("missing/{i}")),
+            dest: format!("f{i}.txt"),
+        })
+        .collect();
+    spec.main_executable = "f0.txt".to_string();
+    let err = build(&spec, &tmp("many.msi")).unwrap_err();
+    assert!(
+        matches!(err, embala_msi::Error::TooManyFiles(32768)),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn non_ascii_spec_is_rejected() {
     let payload = tmp("payload-ascii");
     let mut spec = test_spec(&payload);

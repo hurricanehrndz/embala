@@ -28,7 +28,7 @@ with a Developer ID and notarized. Every archive carries a build-provenance
 attestation:
 
 ```sh
-gh attestation verify embala-0.15.0-x86_64-unknown-linux-musl.tar.gz --repo hurricanehrndz/embala
+gh attestation verify embala-0.16.0-x86_64-unknown-linux-musl.tar.gz --repo hurricanehrndz/embala
 ```
 
 The Linux builds are static musl — no glibc version to match, no runtime
@@ -36,8 +36,8 @@ dependencies at all. The Windows builds import only OS DLLs. The macOS build
 links `libSystem` and friends, as every Mach-O binary must.
 
 ```sh
-tar -xzf embala-0.15.0-x86_64-unknown-linux-musl.tar.gz
-./embala-0.15.0-x86_64-unknown-linux-musl/embala --version
+tar -xzf embala-0.16.0-x86_64-unknown-linux-musl.tar.gz
+./embala-0.16.0-x86_64-unknown-linux-musl/embala --version
 ```
 
 Building from source needs the dev shell once, to cross-compile the embedded
@@ -167,6 +167,40 @@ files = [{ src = "dist/Hello.app", dest = "Hello.app" }]
 - Names and link targets must be valid UTF-8. Sockets, FIFOs, and device
   files are rejected.
 - `optional = true` keeps a directory `src` that is present.
+
+## msi, nupkg and setup directory sources
+
+In `[msi]`, `[nupkg]` and `[setup]` (top-level or in a component), a file
+entry's `src` can also be a directory. Each regular file in its tree becomes
+its own entry with dest `dest/<path in the tree>`, and `dest = "."` puts the
+files directly in the install directory:
+
+```toml
+[setup]
+main-executable = "bin/hello.exe"   # may name a file inside the tree
+files = [{ src = "dist/win", dest = "bin" }]
+```
+
+- A symlink to a file ships the target's bytes. A dangling symlink, a
+  symlink to a directory, and sockets, FIFOs or device files fail the build.
+  A `src` that is itself a symlink to a directory is followed.
+- Empty directories are not shipped. A directory `src` with no files at all
+  is an error, as is `dest = "."` on a file `src`.
+- Dests, and `main-executable`, shortcut targets and the msi service
+  `executable`, are normalized first: `\` reads as `/`, and `./`, a trailing
+  `/` and `//` are dropped, so `"./bin/"` is `"bin"`. An empty dest or one
+  starting with `/` or `\` is an error; only `"."` means the install
+  directory.
+- Two entries with the same dest, or a file where another entry needs a
+  directory (`a` and `a/z.dll`), fail the build, compared case-insensitively
+  (`Foo.dll` and `foo.dll` collide on Windows).
+- `optional = true` drops an absent directory. `main-executable`, a shortcut
+  target or a service executable inside it is then an error, as for an
+  absent file.
+- `[nupkg]` `shim = false` on a directory applies to the `.exe` files in it,
+  the only files Chocolatey shims. Style `"download"` never reads `src`, so
+  nothing is expanded there.
+- An `.msi` holds at most 32767 files.
 
 ## pkg components
 

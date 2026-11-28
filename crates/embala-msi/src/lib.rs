@@ -157,6 +157,9 @@ pub enum Error {
     NonAscii { field: String, value: String },
     #[error("msi: no files to package")]
     NoFiles,
+    // File.Sequence and Media.LastSequence are 16-bit ints.
+    #[error("msi: {0} files is more than an MSI can hold (at most 32767)")]
+    TooManyFiles(usize),
     #[error("msi dest {0:?} must be a relative /-separated path without empty or '..' segments")]
     InvalidDest(String),
     #[error("msi main-executable {0:?} does not match any file dest")]
@@ -243,6 +246,9 @@ fn validate(spec: &MsiSpec) -> Result<()> {
     ensure_ascii("main-executable", &spec.main_executable)?;
     if spec.files.is_empty() {
         return Err(Error::NoFiles);
+    }
+    if spec.files.len() > i16::MAX as usize {
+        return Err(Error::TooManyFiles(spec.files.len()));
     }
     let mut seen = std::collections::BTreeSet::new();
     for file in &spec.files {
