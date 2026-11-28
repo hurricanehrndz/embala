@@ -75,7 +75,7 @@ fn build_is_reproducible_and_structurally_valid() {
     let summary = package.summary_info();
     assert_eq!(summary.codepage(), msi::CodePage::Windows1252);
     assert_eq!(summary.arch(), Some("x64"));
-    assert_eq!(summary.languages(), vec![msi::Language::from_code(1033)]);
+    assert_eq!(summary.languages(), vec![msi::LanguageId::from_id(1033)]);
     assert_eq!(summary.word_count(), Some(2));
     assert_eq!(summary.page_count(), Some(200));
     assert!(summary.uuid().is_some(), "PackageCode must be set");
