@@ -573,7 +573,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "embala"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "apple-bundles",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "embala-msi"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "cab",
  "cfb",
@@ -611,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "embala-nupkg"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "quick-xml",
  "sha2 0.11.1",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "embala-pkg"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "apple-bom",
  "apple-xar",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "embala-setup"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "editpe",
  "embala-setup-overlay",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "embala-setup-overlay"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "embala-setup-runtime"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "embala-setup-overlay",
  "mlua",
