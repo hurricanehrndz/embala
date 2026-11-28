@@ -77,15 +77,12 @@ fn element_attrs(xml: &[u8], tag: &str) -> Vec<BTreeMap<String, String>> {
     let mut found = Vec::new();
     loop {
         match reader.read_event().unwrap() {
-            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == tag.as_bytes() => {
+            Event::Start(e) | Event::Empty(e) if e.name().as_ref() == tag => {
                 found.push(
                     e.attributes()
                         .map(|a| {
                             let a = a.unwrap();
-                            (
-                                String::from_utf8(a.key.as_ref().to_vec()).unwrap(),
-                                String::from_utf8(a.value.to_vec()).unwrap(),
-                            )
+                            (a.key.as_ref().to_owned(), a.value.into_owned())
                         })
                         .collect(),
                 );
