@@ -92,48 +92,35 @@ fn read_pe(path: &Path, file: &mut File) -> Result<Value> {
     let Some(blob) = version_blob(file)? else {
         return Ok(info);
     };
-    // editpe's parser is stricter than Windows: it drops strings whose wType
-    // isn't 1 (text) and rejects a string whose value length counts bytes
-    // instead of characters. Such files error here (or lose those strings)
-    // even though Explorer shows them.
-    let version = editpe::VersionInfo::parse(&blob).context("invalid VERSIONINFO resource")?;
-    // FixedFileInfo is packed: copy the dwords out by value.
-    let fixed = version.info;
-    let (file_version, product_version) = (fixed.file_version, fixed.product_version);
-    info["file_version"] = four_part(file_version.major, file_version.minor).into();
-    info["product_version"] = four_part(product_version.major, product_version.minor).into();
+    let version = parse_version(&blob).context("invalid VERSIONINFO resource")?;
+    info["file_version"] = version.file_version.into();
+    info["product_version"] = version.product_version.into();
     // Windows version queries (and sofcat) read the table named by the first
     // Translation entry: `<lang><codepage>` as 8 hex digits. Without a match,
     // fall back to the first table and say so.
     let translation = version
-        .vars
+        .translations
         .first()
-        .map(|&var| format!("{:04x}{:04x}", { var.major }, { var.minor }));
+        .map(|(lang, codepage)| format!("{lang:04x}{codepage:04x}"));
     let matching = translation.as_ref().and_then(|t| {
         version
-            .strings
+            .tables
             .iter()
-            .find(|table| table.key.eq_ignore_ascii_case(t))
+            .find(|(key, _)| key.eq_ignore_ascii_case(t))
     });
     let table = matching.or_else(|| {
-        let first = version.strings.first()?;
+        let (key, _) = version.tables.first()?;
         let why = match &translation {
             Some(t) => format!("does not match the first translation {t}"),
             None => "has no translation".to_string(),
         };
         eprintln!(
-            "warning: {}: string table key {} {why}, so Windows version queries may not find these strings",
+            "warning: {}: string table key {key} {why}, so Windows version queries may not find these strings",
             path.display(),
-            first.key
         );
-        Some(first)
+        version.tables.first()
     });
-    if let Some(table) = table {
-        let strings: BTreeMap<&str, &str> = table
-            .strings
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
+    if let Some((_, strings)) = table {
         info["strings"] = json!(strings);
     }
     Ok(info)
@@ -141,6 +128,129 @@ fn read_pe(path: &Path, file: &mut File) -> Result<Value> {
 
 fn four_part(ms: u32, ls: u32) -> String {
     format!("{}.{}.{}.{}", ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff)
+}
+
+/// What `embala info` reports from a VS_VERSIONINFO blob.
+struct Version {
+    file_version: String,
+    product_version: String,
+    /// String tables in file order: `(key, strings)`.
+    tables: Vec<(String, BTreeMap<String, String>)>,
+    /// Translation entries: `(language, codepage)`.
+    translations: Vec<(u16, u16)>,
+}
+
+/// Parse VS_VERSIONINFO as leniently as Windows' VerQueryValue. WiX Burn
+/// bundles write string value lengths in bytes rather than characters and mark
+/// text values as binary (wType 0), so a string's value is its declared length
+/// clamped to its block, up to the first NUL, whatever its wType. A length of 0
+/// reads as "" even with text in the block, as Windows and pefile both do. A
+/// length shorter than the text truncates it, as pefile and editpe did; Windows
+/// reports the same short length but leaves the rest readable up to the NUL.
+/// Only a missing FixedFileInfo fails the parse.
+fn parse_version(blob: &[u8]) -> Result<Version> {
+    let Some(root) = version_nodes(blob, 0, blob.len()).into_iter().next() else {
+        bail!("empty VERSIONINFO");
+    };
+    let fixed = blob
+        .get(root.value_at..(root.value_at + 52).min(root.end))
+        .filter(|f| root.value_len == 52 && f.len() == 52)
+        .filter(|f| u32_at(f, 0).ok() == Some(0xfeef04bd))
+        .context("missing VS_FIXEDFILEINFO")?;
+    let mut version = Version {
+        file_version: four_part(u32_at(fixed, 8)?, u32_at(fixed, 12)?),
+        product_version: four_part(u32_at(fixed, 16)?, u32_at(fixed, 20)?),
+        tables: Vec::new(),
+        translations: Vec::new(),
+    };
+    let children_at = root.value_at + usize::from(root.value_len);
+    for child in version_nodes(blob, children_at, root.end) {
+        let grandchildren = version_nodes(blob, child.value_at, child.end);
+        match child.key.as_str() {
+            "StringFileInfo" => {
+                for table in grandchildren {
+                    let strings = version_nodes(blob, table.value_at, table.end)
+                        .into_iter()
+                        .map(|s| {
+                            let end = (s.value_at + usize::from(s.value_len) * 2).min(s.end);
+                            let value = utf16_until_nul(&blob[s.value_at.min(end)..end]);
+                            (s.key, value)
+                        })
+                        .collect();
+                    version.tables.push((table.key, strings));
+                }
+            }
+            "VarFileInfo" => {
+                for var in grandchildren.into_iter().filter(|v| v.key == "Translation") {
+                    let end = (var.value_at + usize::from(var.value_len)).min(var.end);
+                    let value = &blob[var.value_at.min(end)..end];
+                    version
+                        .translations
+                        .extend(value.as_chunks::<4>().0.iter().map(|c| {
+                            (
+                                u16::from_le_bytes([c[0], c[1]]),
+                                u16::from_le_bytes([c[2], c[3]]),
+                            )
+                        }));
+                }
+            }
+            // Windows ignores children it doesn't know; so do we.
+            _ => {}
+        }
+    }
+    Ok(version)
+}
+
+/// One VS_VERSIONINFO node header: `wLength wValueLength wType szKey`, with
+/// `end` clamped to the parent and `value_at` the dword after the key.
+struct VersionNode {
+    key: String,
+    value_len: u16,
+    value_at: usize,
+    end: usize,
+}
+
+/// The sibling nodes in `blob[at..end]`. A node whose key has no NUL inside its
+/// block is skipped. A node too short for its own header leaves no way to find
+/// the next one, so the walk stops there, keeping the nodes before it.
+fn version_nodes(blob: &[u8], mut at: usize, end: usize) -> Vec<VersionNode> {
+    let mut nodes = Vec::new();
+    loop {
+        at = at.next_multiple_of(4);
+        let Ok(len) = u16_at(blob, at) else { break };
+        let node_end = (at + usize::from(len)).min(end);
+        if usize::from(len) < 6 || at + 6 > node_end {
+            break;
+        }
+        let units: Vec<u16> = blob[at + 6..node_end]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        if let Some(nul) = units.iter().position(|&u| u == 0) {
+            nodes.push(VersionNode {
+                key: String::from_utf16_lossy(&units[..nul]),
+                value_len: u16_at(blob, at + 2).unwrap_or(0),
+                value_at: (at + 6 + nul * 2 + 2).next_multiple_of(4),
+                end: node_end,
+            });
+        }
+        at = node_end;
+    }
+    nodes
+}
+
+/// UTF-16LE text up to the first NUL (or the end of `bytes`).
+fn utf16_until_nul(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 fn read_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<()> {

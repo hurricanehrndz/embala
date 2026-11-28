@@ -281,3 +281,144 @@ fn hostile_pes_fail_cleanly() {
         assert!(stderr.contains(expected), "{name}: {stderr}");
     }
 }
+
+fn utf16z(s: &str) -> Vec<u8> {
+    let mut v = utf16(s);
+    v.extend([0, 0]);
+    v
+}
+
+fn pad4(v: &mut Vec<u8>) {
+    v.resize(v.len().next_multiple_of(4), 0);
+}
+
+/// A VS_VERSIONINFO node with its true wLength and the given wValueLength.
+fn vs_node(key: &str, value_len: u16, type_: u16, value: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
+    let mut node = vec![0u8; 6];
+    node.extend(utf16z(key));
+    pad4(&mut node);
+    node.extend(value);
+    for child in children {
+        pad4(&mut node);
+        node.extend(child);
+    }
+    let len = u16::try_from(node.len()).unwrap();
+    node[..2].copy_from_slice(&len.to_le_bytes());
+    node[2..4].copy_from_slice(&value_len.to_le_bytes());
+    node[4..6].copy_from_slice(&type_.to_le_bytes());
+    node
+}
+
+/// A text String entry declaring `value_len` (the spec says WCHARs, NUL
+/// included).
+fn vs_string(key: &str, value: &str, value_len: u16, type_: u16) -> Vec<u8> {
+    vs_node(key, value_len, type_, &utf16z(value), &[])
+}
+
+/// VS_VERSIONINFO at 14.44.35211.0 with one `040904e4` table of `strings`.
+fn versioninfo(strings: &[Vec<u8>]) -> Vec<u8> {
+    let mut fixed = vec![0u8; 52];
+    let (ms, ls) = ((14u32 << 16) | 44, 35211u32 << 16);
+    for (at, v) in [(0, 0xfeef04bd), (8, ms), (12, ls), (16, ms), (20, ls)] {
+        fixed[at..at + 4].copy_from_slice(&u32::to_le_bytes(v));
+    }
+    let table = vs_node("040904e4", 0, 1, &[], strings);
+    let string_info = vs_node("StringFileInfo", 0, 1, &[], &[table]);
+    let translation = vs_node("Translation", 4, 0, &[0x09, 0x04, 0xe4, 0x04], &[]);
+    let var_info = vs_node("VarFileInfo", 0, 1, &[], &[translation]);
+    vs_node("VS_VERSION_INFO", 52, 0, &fixed, &[string_info, var_info])
+}
+
+/// `hostile_pe` with a resource tree RT_VERSION → 1 → 0x409 holding `blob`.
+fn versioninfo_pe(blob: &[u8]) -> Vec<u8> {
+    let mut rsrc = vec![0u8; 0x58];
+    // Three one-ID-entry directories, then the data entry at 0x48.
+    for (dir, id, next) in [
+        (0x00, 16u32, 0x8000_0018u32),
+        (0x18, 1, 0x8000_0030),
+        (0x30, 0x409, 0x48),
+    ] {
+        rsrc[dir + 14..dir + 16].copy_from_slice(&1u16.to_le_bytes());
+        rsrc[dir + 16..dir + 20].copy_from_slice(&id.to_le_bytes());
+        rsrc[dir + 20..dir + 24].copy_from_slice(&next.to_le_bytes());
+    }
+    rsrc[0x48..0x4c].copy_from_slice(&(0x1000u32 + 0x58).to_le_bytes());
+    rsrc[0x4c..0x50].copy_from_slice(&u32::try_from(blob.len()).unwrap().to_le_bytes());
+    rsrc.extend(blob);
+    // The section's SizeOfRawData must cover the whole tree.
+    let mut pe = hostile_pe(0x1000, 0x200);
+    let raw_size = 0x58 + 0xf0 + 16;
+    pe[raw_size..raw_size + 4].copy_from_slice(&u32::try_from(rsrc.len()).unwrap().to_le_bytes());
+    pe.extend(rsrc);
+    pe
+}
+
+#[test]
+fn pe_string_lengths_in_bytes_are_read_like_windows() {
+    // Why: WiX Burn bundles declare each String's wValueLength in bytes, not
+    // WCHARs, and mark text as binary (wType 0), so the value overruns its
+    // block. Windows and pefile read them anyway; a recipe needs them too.
+    // wLength/wValueLength below match a real Burn bundle's headers.
+    let dir = tmp("info-pe-byte-lengths");
+    let file = dir.join("bundle.exe");
+    let blob = versioninfo(&[
+        vs_string("CompanyName", "Microsoft Corporation", 44, 0),
+        vs_string("FileVersion", "14.44.35211.0", 28, 0),
+        vs_string("InternalName", "setup", 6, 1),
+        vs_string("ProductVersion", "14.44.35211.0", 28, 0),
+    ]);
+    fs::write(&file, versioninfo_pe(&blob)).unwrap();
+    let info = info_json(&file);
+    assert_eq!(info["file_version"], "14.44.35211.0");
+    assert_eq!(info["product_version"], "14.44.35211.0");
+    assert_eq!(
+        info["strings"],
+        serde_json::json!({
+            "CompanyName": "Microsoft Corporation",
+            "FileVersion": "14.44.35211.0",
+            "InternalName": "setup",
+            "ProductVersion": "14.44.35211.0",
+        })
+    );
+}
+
+#[test]
+fn pe_conformant_and_odd_strings_read_like_windows() {
+    // Why: conformant values, trailing padding included, must come back
+    // untouched (callers strip it themselves), and one unreadable entry must
+    // cost only that entry, not the whole file.
+    let dir = tmp("info-pe-odd-strings");
+    let file = dir.join("odd.exe");
+    // Key with no NUL inside its 12-byte block.
+    let mut garbage = vec![12, 0, 0, 0, 1, 0];
+    garbage.extend(utf16("ABC"));
+    let blob = versioninfo(&[
+        vs_string("Comments", "padded   ", 10, 1),
+        garbage,
+        // Windows reads a zero wValueLength as "" even with text present.
+        vs_string("FileDescription", "ignored", 0, 1),
+        vs_string("ProductName", "after the garbage", 18, 1),
+        // No NUL and an overlong wValueLength: the value stops at its own
+        // block, before the next entry's header.
+        vs_node("LegalCopyright", 100, 1, &utf16("abcd"), &[]),
+        // wLength far past the table: clamped to the table, so the value stops
+        // before VarFileInfo.
+        {
+            let mut entry = vs_node("LegalTrademarks", 100, 1, &utf16("wxyz"), &[]);
+            entry[..2].copy_from_slice(&u16::MAX.to_le_bytes());
+            entry
+        },
+    ]);
+    fs::write(&file, versioninfo_pe(&blob)).unwrap();
+    let info = info_json(&file);
+    assert_eq!(
+        info["strings"],
+        serde_json::json!({
+            "Comments": "padded   ",
+            "FileDescription": "",
+            "LegalCopyright": "abcd",
+            "LegalTrademarks": "wxyz",
+            "ProductName": "after the garbage",
+        })
+    );
+}

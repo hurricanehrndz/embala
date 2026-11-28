@@ -28,7 +28,7 @@ with a Developer ID and notarized. Every archive carries a build-provenance
 attestation:
 
 ```sh
-gh attestation verify embala-0.16.0-x86_64-unknown-linux-musl.tar.gz --repo hurricanehrndz/embala
+gh attestation verify embala-0.17.0-x86_64-unknown-linux-musl.tar.gz --repo hurricanehrndz/embala
 ```
 
 The Linux builds are static musl — no glibc version to match, no runtime
@@ -36,8 +36,8 @@ dependencies at all. The Windows builds import only OS DLLs. The macOS build
 links `libSystem` and friends, as every Mach-O binary must.
 
 ```sh
-tar -xzf embala-0.16.0-x86_64-unknown-linux-musl.tar.gz
-./embala-0.16.0-x86_64-unknown-linux-musl/embala --version
+tar -xzf embala-0.17.0-x86_64-unknown-linux-musl.tar.gz
+./embala-0.17.0-x86_64-unknown-linux-musl/embala --version
 ```
 
 Building from source needs the dev shell once, to cross-compile the embedded
@@ -343,10 +343,10 @@ For a PE, `file_version` and `product_version` come from the fixed
 VERSIONINFO fields and `strings` is the string table named by the first
 translation, the one Windows reads, unmodified. If no table matches, `strings`
 is the first table and a warning goes to stderr. A PE without VERSIONINFO
-still exits 0, with `null` versions and empty `strings`. The VERSIONINFO parser
-is stricter than Windows: it skips strings not marked as text and rejects
-strings whose length is given in bytes, so a few files that Explorer shows fine
-fail or lose strings here.
+still exits 0, with `null` versions and empty `strings`. Strings are read the
+way Windows reads them: a value whose declared length overruns its entry (WiX
+Burn bundles count it in bytes) is cut at its entry and its first NUL, and an
+entry too malformed to read is skipped rather than failing the file.
 For an MSI, `properties` is the whole Property table. Values are reported as
 stored; nothing is converted to SemVer. Any other file, or one that can't be
 parsed, exits non-zero with an error naming the file.
