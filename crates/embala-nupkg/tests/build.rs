@@ -82,6 +82,10 @@ fn download_spec() -> NupkgSpec {
 }
 
 /// Entry name -> contents, for exact-set assertions.
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn read_entries(nupkg: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut archive = zip::ZipArchive::new(fs::File::open(nupkg).unwrap()).unwrap();
     let mut entries = BTreeMap::new();
@@ -89,7 +93,7 @@ fn read_entries(nupkg: &Path) -> BTreeMap<String, Vec<u8>> {
         let mut entry = archive.by_index(i).unwrap();
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).unwrap();
-        entries.insert(entry.name().to_string(), bytes);
+        entries.insert(entry.name().unwrap().to_string(), bytes);
     }
     entries
 }
@@ -108,7 +112,7 @@ fn nuspec_texts(bytes: &[u8]) -> BTreeMap<String, String> {
     loop {
         match reader.read_event().unwrap() {
             quick_xml::events::Event::Start(e) => {
-                path.push(String::from_utf8(e.name().as_ref().to_vec()).unwrap());
+                path.push(e.name().as_ref().to_owned());
             }
             quick_xml::events::Event::End(_) => {
                 path.pop();
@@ -117,12 +121,12 @@ fn nuspec_texts(bytes: &[u8]) -> BTreeMap<String, String> {
                 texts
                     .entry(path.join("/"))
                     .or_insert_with(String::new)
-                    .push_str(&t.decode().unwrap());
+                    .push_str(&t.xml10_content());
             }
             // quick-xml splits text at entity references; resolve the
             // predefined XML entities so escaping round-trips.
             quick_xml::events::Event::GeneralRef(r) => {
-                let name = String::from_utf8(r.to_vec()).unwrap();
+                let name = r.to_string();
                 let resolved = match name.as_str() {
                     "amp" => '&',
                     "lt" => '<',
@@ -168,7 +172,7 @@ fn embedded_package_has_exact_entries_and_verification_checksum() {
     assert_eq!(entries["tools/hello.exe"], PAYLOAD_EXE);
 
     // VERIFICATION.txt carries the payload's sha256.
-    let expected_sha = format!("{:x}", Sha256::digest(PAYLOAD_EXE));
+    let expected_sha = hex(&Sha256::digest(PAYLOAD_EXE));
     let verification = String::from_utf8(entries["tools/VERIFICATION.txt"].clone()).unwrap();
     assert!(
         verification.contains(&format!("hello.exe: {expected_sha}")),
@@ -599,7 +603,7 @@ fn packages_without_new_keys_keep_their_bytes() {
     ] {
         let out = tmp(&format!("pin-{label}.nupkg"));
         build(&spec, &out).unwrap();
-        let actual = format!("{:x}", Sha256::digest(fs::read(&out).unwrap()));
+        let actual = hex(&Sha256::digest(fs::read(&out).unwrap()));
         assert_eq!(actual, expected, "{label} nupkg bytes changed");
     }
 }
