@@ -569,7 +569,6 @@ dependencies = [
  "apple-bundles",
  "apple-xar",
  "clap",
- "editpe",
  "embala-msi",
  "embala-nupkg",
  "embala-pkg",

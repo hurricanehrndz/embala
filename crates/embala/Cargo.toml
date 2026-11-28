@@ -17,7 +17,6 @@ embala-msi = { version = "0.16.0", path = "../embala-msi" }
 embala-nupkg = { version = "0.16.0", path = "../embala-nupkg" }
 embala-pkg = { version = "0.16.0", path = "../embala-pkg" }
 embala-setup = { version = "0.16.0", path = "../embala-setup" }
-editpe = "0.2.3"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 msi = "0.10"
 plist = "1"
