@@ -31,7 +31,7 @@ serde_json = "1"
 # --workspace` still links on Linux. kernel: AttachConsole/console-ctrl/version;
 # user: MessageBox/SendMessageTimeout; advapi: registry; shell+ole: IShellLink +
 # ShellExecuteEx (UAC relaunch).
-winsafe = { version = "0.0.28", features = [
+winsafe = { version = "0.0.29", features = [
     "kernel",
     "user",
     "advapi",
